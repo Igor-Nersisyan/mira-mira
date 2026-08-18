@@ -1,10 +1,38 @@
 ---
-name: gpt-oss-120b reasoning tokens via neuraldeep.ru
-description: gpt-oss-120b (served via neuraldeep.ru's OpenAI-compatible API) streams internal reasoning under a separate field before real output — relevant to any future streaming integration with this model/provider.
+name: gpt-oss-120b reasoning latency and streaming quirks (neuraldeep.ru)
+description: Non-obvious latency/streaming behavior of the neuraldeep.ru gpt-oss-120b endpoint — read before tuning perceived "liveness" or timeouts for AI-streaming features on this provider.
 ---
 
-When streaming chat completions from `gpt-oss-120b` (neuraldeep.ru, `https://api.neuraldeep.tech/v1/chat/completions`), each SSE chunk's `delta` can contain a `reasoning_content` field (the model's internal "thinking") that is populated *before* `delta.content` (the real output) starts appearing. A naive stream consumer that only reads `delta.content` will see nothing for a while, then real text.
+## Reasoning tokens are not incrementally streamed by this provider/gateway
+`gpt-oss-120b` via neuraldeep.ru streams hidden "thinking" under `delta.reasoning_content`
+before any `delta.content`. In principle a reasoning model can stream those tokens
+live, but empirically **this provider/gateway holds the SSE connection open with
+zero bytes for the entire reasoning phase** and only starts emitting frames once
+real `content` begins. Observed: ~4s silence for a short chat system prompt, ~15-20s+
+silence for a longer system prompt (e.g. one with a large knowledge-base block
+embedded). This is a property of the provider/gateway, not a bug in the app's own
+SSE relay — don't assume it can be fixed by touching client-side stream-consumption
+code.
 
-**Why this matters:** with a long system prompt (e.g. one containing a large embedded knowledge base) and a low `max_tokens` budget, the model can spend its *entire* token budget on `reasoning_content` and never emit any `delta.content` at all — the stream completes successfully but the visible output is empty. This looks like a silent failure, not an error, so it's easy to miss in testing with short prompts (which don't trigger it) and only surface in production with real prompts.
+**Why this matters:** a UI that shows nothing during this window (e.g. a static
+placeholder with just a small spinner badge) reads to users as "it generated
+everything, then dumped it at the end" even though token-by-token delivery is
+completely genuine once it starts. Fix perceived liveness by giving the *waiting*
+state its own continuous visual activity (e.g. a pulsing skeleton in the actual
+content area), not by trying to coax the provider into streaming reasoning tokens.
 
-**How to apply:** when integrating this model (or checking why a stream is inexplicably producing no output with a large prompt), (1) set `reasoning_effort: "low"` in the request body to cap reasoning length, and (2) size `max_tokens` generously (at least ~1.5-3x the target output length) so reasoning doesn't crowd out the actual answer. Only yield/forward `delta.content`, ignore `delta.reasoning_content`.
+## Idle-timeout streaming connections to this provider needs real headroom
+A raw `fetch` to this endpoint can occasionally hang far longer than any normal
+generation (observed once: ~233s vs. a normal ~7-37s) with no data and no error —
+worth guarding with a client-side **idle** timeout (reset per byte received, not a
+flat deadline, since the legitimate silent reasoning phase above must fit inside
+it). Calibrate the idle threshold well above the largest legitimate silent phase
+you've measured for that specific prompt/endpoint — 20s was too aggressive and
+fired false positives during normal (if slow) operation; ~45s cleared it. Retrying
+after a stall restarts the whole generation from scratch (no resume), so being
+too aggressive here actively makes latency worse, not better.
+
+**How to apply:** any new streaming call to this provider (or a similarly-shaped
+gateway) should default to a generous idle timeout and measure actual worst-case
+silent-phase duration empirically (via timestamped curl, not assumption) before
+picking a threshold.

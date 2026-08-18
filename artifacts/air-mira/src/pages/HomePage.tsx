@@ -5,6 +5,7 @@ import { Send, RotateCcw, Sparkles } from 'lucide-react';
 import { MessageBubble } from '@/components/chat/MessageBubble';
 import { TypingIndicator } from '@/components/chat/TypingIndicator';
 import { HeroBlock } from '@/components/content/HeroBlock';
+import { HtmlPanelSkeleton } from '@/components/content/HtmlPanelSkeleton';
 import { cn } from '@/lib/utils';
 
 // Defense-in-depth: the server already sanitizes generated HTML to a
@@ -185,6 +186,12 @@ export default function HomePage() {
             className="w-full max-w-5xl mx-auto p-4 sm:p-8 lg:p-12 animate-in fade-in slide-in-from-bottom-4 duration-500 ease-out"
             dangerouslySetInnerHTML={{ __html: safeHtml }} 
           />
+        ) : isGeneratingHtml ? (
+          // First generation for this conversation is in flight and no
+          // snapshot has arrived yet — show a live "building" skeleton
+          // instead of leaving the static hero block up, so the panel
+          // never looks idle while Mira is working.
+          <HtmlPanelSkeleton />
         ) : (
           <HeroBlock />
         )}

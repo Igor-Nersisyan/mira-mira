@@ -6,6 +6,8 @@ import { getNeuraldeepApiKey, getNeuraldeepBaseUrl } from "../config/env";
 import {
   NEURALDEEP_MODEL,
   NEURALDEEP_REASONING_EFFORT,
+  NON_STREAMING_TIMEOUT_MS,
+  STREAM_IDLE_TIMEOUT_MS,
 } from "../config/constants";
 
 export type ProviderMessage = {
@@ -30,6 +32,13 @@ function buildRequestBody(params: CompletionParams, stream: boolean) {
   });
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
+}
+
 async function readErrorBody(response: Response): Promise<string> {
   try {
     const text = await response.text();
@@ -46,14 +55,24 @@ export async function createChatCompletion(
   const apiKey = getNeuraldeepApiKey();
   const baseUrl = getNeuraldeepBaseUrl();
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: buildRequestBody(params, false),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: buildRequestBody(params, false),
+      signal: AbortSignal.timeout(NON_STREAMING_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw isAbortError(err)
+      ? new Error(
+          `[model:neuraldeep] Провайдер ИИ не ответил за ${NON_STREAMING_TIMEOUT_MS / 1000} секунд (таймаут)`,
+        )
+      : err;
+  }
 
   if (!response.ok) {
     const detail = await readErrorBody(response);
@@ -85,16 +104,45 @@ export async function* streamChatCompletion(
   const apiKey = getNeuraldeepApiKey();
   const baseUrl = getNeuraldeepBaseUrl();
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: buildRequestBody(params, true),
-  });
+  // Idle (not flat) timeout: reasoning models stay silent for a while
+  // before the first visible token, so we can't use a short flat deadline.
+  // Instead the clock resets on every byte received (including hidden
+  // reasoning deltas) and only fires if the connection truly stalls —
+  // observed in production as `fetch` hanging for minutes with no data.
+  const controller = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> = setTimeout(() => {}, 0);
+  const armIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      controller.abort(
+        new Error(
+          `[model:neuraldeep] Провайдер ИИ не прислал данных за ${STREAM_IDLE_TIMEOUT_MS / 1000} секунд (соединение зависло)`,
+        ),
+      );
+    }, STREAM_IDLE_TIMEOUT_MS);
+  };
+  armIdleTimer();
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: buildRequestBody(params, true),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(idleTimer);
+    throw controller.signal.aborted && controller.signal.reason instanceof Error
+      ? controller.signal.reason
+      : err;
+  }
 
   if (!response.ok || !response.body) {
+    clearTimeout(idleTimer);
     const detail = await readErrorBody(response);
     throw new Error(
       `[model:neuraldeep] Провайдер ИИ ответил ошибкой (HTTP ${response.status}): ${detail}`,
@@ -107,7 +155,17 @@ export async function* streamChatCompletion(
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      let read: { done: boolean; value: Uint8Array | undefined };
+      try {
+        read = await reader.read();
+      } catch (err) {
+        throw controller.signal.aborted &&
+          controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : err;
+      }
+      armIdleTimer();
+      const { done, value } = read;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
@@ -132,6 +190,7 @@ export async function* streamChatCompletion(
       }
     }
   } finally {
+    clearTimeout(idleTimer);
     reader.releaseLock();
   }
 }
