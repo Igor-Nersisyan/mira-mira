@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "AIR Mira"
+description = "A demo web app for AIR Mira, a Russian B2B SaaS AI-recruiter that sources, calls, and interviews candidates 24/7. Split-screen sales chat: an AI recruiter persona 'Mira' talks with the visitor on one side while an AI-generated content panel (pricing tables, feature cards, comparisons) reacts live on the other."
+version = "1.0.0"
+id = "artifacts/air-mira"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22616
+
+[services.development]
+run = "pnpm --filter @workspace/air-mira run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/air-mira", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/air-mira/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22616"
+BASE_PATH = "/"
